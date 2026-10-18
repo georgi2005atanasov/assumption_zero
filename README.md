@@ -27,6 +27,51 @@ book and signal updates, reservations, order transitions, decoding, and warmed
 core allocations. They need no database, API keys, or running simulator. Initial
 builds download the toolchain and dependencies; `--locked` uses `Cargo.lock`.
 
+## Code structure
+
+The project stays in one crate. Each folder groups one responsibility, and its
+`mod.rs` exposes a small public interface. Internal files can be navigated without
+changing imports such as `assumption_zero::domain::Config` or
+`assumption_zero::feed::Feed`.
+
+| Location | Responsibility |
+| --- | --- |
+| `src/main.rs`, `src/app/` | Execution-mode selection and replay workflow |
+| `src/domain/` | Instrument filters, order books, strategy configuration, signals, and quote pricing |
+| `src/runtime/ledger.rs` | Shared account balances and fund reservations |
+| `src/runtime/instrument/` | Instrument state, market updates, reconciliation, and order transitions |
+| `src/feed/` | SBE layout validation, decimal decoding, and market-event dispatch |
+| `src/live/` | Binance connections, REST bootstrap, account events, and PostgreSQL recording |
+| `src/simulation/` | Local exchange protocol, trading state, socket coordination, and reporting |
+| `src/metrics/` | Allocation accounting, clocks, benchmark reports, and deterministic hashes |
+| `src/state.rs`, `src/symbols.json` | Replay fixture loading and synthetic starting state |
+| `tests/` | Numeric parity vectors, core behavior, and warmed allocation checks |
+
+Start with `feed/processor.rs` to follow a market message. It validates the frame
+through `feed/sbe.rs`, updates the instrument runtime, and records the resulting
+decision. The runtime combines the book, rolling signal histories, inventory, and
+shared ledger; the pricing calculation lives in `domain/pricing.rs`. In the local
+exchange mode, `simulation/trader.rs` turns decisions into commands and applies
+execution reports. Socket tasks queue data; the trading state retains one owner.
+
+### Refactoring and benchmark comparability
+
+Keep calculation order, decimal conversions, buffer capacities, event sequencing,
+and measurement boundaries stable when reorganizing this code. Report field names,
+schema versions, decision traces, and state hashes are shared with the C# tools.
+The release profile and dependency lockfile are also part of the benchmark setup.
+
+Use `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`,
+and the release tests above for local validation. The allocation test checks the
+warmed decode/book/signal/quote path. The shared integration suite below exercises
+replay, local live-adapter fixtures, and simulated exchange behavior.
+
+Matching decisions, state hashes, and allocation counts establishes functional
+comparability. It does not establish identical latency or throughput: module
+layout can affect compiler output. For timing comparisons, use the documented
+benchmark procedure with the same toolchain, inputs, and machine conditions, and
+retain the original executable alongside the recorded report.
+
 ## Set up the simulator
 
 For an end-to-end demo, install the .NET 10 SDK and OpenSSL, and clone the C#

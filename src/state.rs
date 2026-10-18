@@ -1,4 +1,9 @@
-use crate::{domain::*, runtime::*};
+//! Synthetic replay setup and strict JSON fixture loading.
+
+use crate::{
+    domain::{Config, Instrument, Level},
+    runtime::{Ledger, Runtime},
+};
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -11,9 +16,11 @@ pub fn decimal(v: &Value) -> Result<Decimal> {
     )
     .context("invalid decimal")
 }
+
 pub fn symbols() -> Vec<String> {
     serde_json::from_str(include_str!("symbols.json")).unwrap()
 }
+
 pub fn synthetic() -> (Ledger, Vec<Runtime>) {
     let symbols = symbols();
     let mut assets = vec!["USDT".to_owned()];
@@ -50,6 +57,7 @@ pub fn synthetic() -> (Ledger, Vec<Runtime>) {
         .collect();
     (a, rs)
 }
+
 pub fn levels(i: &Instrument, v: &Value, strict: bool) -> Result<Vec<Level>> {
     v.as_array()
         .context("levels must be an array")?
@@ -69,6 +77,7 @@ pub fn levels(i: &Instrument, v: &Value, strict: bool) -> Result<Vec<Level>> {
         })
         .collect()
 }
+
 pub fn fixture(path: &str) -> Result<(Ledger, Vec<Runtime>)> {
     let v: Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let balances = v["balances"].as_array().context("balances required")?;
