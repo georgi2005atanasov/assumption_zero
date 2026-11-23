@@ -156,15 +156,8 @@ impl Benchmark {
                     .collect(),
             )
         };
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let memory = |field: &str| {
-            status
-                .lines()
-                .find_map(|l| l.strip_prefix(field))
-                .and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok())
-                .map(|x| x * 1024)
-                .unwrap_or(0)
-        };
+        let resident = super::memory::resident_bytes();
+        let memory_error = resident.as_ref().err().map(ToString::to_string);
         json!({
             "SchemaVersion": 3,
             "BuildConfiguration": if cfg!(debug_assertions){"Debug"}else{"Release"},
@@ -192,8 +185,9 @@ impl Benchmark {
             "CpuCores": if duration==0{0.0}else{cpu_ns as f64/duration as f64},
             "CpuNanosecondsPerFrame": if measured.is_empty(){0.0}else{cpu_ns as f64/measured.len() as f64},
             "MemorySnapshotPhase": "after_replay_before_report",
-            "ResidentBytes": memory("VmRSS:"),
-            "PeakResidentBytes": memory("VmHWM:"),
+            "MemoryMeasurementError": memory_error,
+            "ResidentBytes": resident.ok(),
+            "PeakResidentBytes": super::memory::peak_resident_bytes(),
             "ManagedHeapBytes": null,
             "ManagedAllocatedBytes": null,
             "ManagedAllocatedBytesPerFrame": null,

@@ -25,6 +25,11 @@ pub(super) struct Trader {
     pub(super) measure: bool,
     command_times: HashMap<i64, i64>,
     pub(super) response_times: Vec<i64>,
+    pub(super) response_starts: Vec<i64>,
+    pub(super) accepted: i64,
+    pub(super) fills: i64,
+    pub(super) rejected: i64,
+    pub(super) cancelled: i64,
     cancels: HashMap<i64, Command>,
     pending: HashMap<(usize, bool), Pending>,
     pub(super) next: i64,
@@ -43,6 +48,11 @@ impl Trader {
             measure: false,
             command_times: HashMap::new(),
             response_times: vec![],
+            response_starts: vec![],
+            accepted: 0,
+            fills: 0,
+            rejected: 0,
+            cancelled: 0,
             cancels: HashMap::new(),
             pending: HashMap::new(),
             next: 0,
@@ -56,6 +66,18 @@ impl Trader {
         }
     }
 
+    pub(super) fn work(&self) -> [i64; 8] {
+        [
+            self.next,
+            self.sequence,
+            self.accepted,
+            self.fills,
+            self.rejected,
+            self.cancelled,
+            self.decisions as i64,
+            self.ready as i64,
+        ]
+    }
     fn trace(&mut self, s: String) {
         self.trace.update(s.as_bytes());
         self.trace.update(b"\n");
@@ -257,7 +279,20 @@ impl Trader {
         if let Some(created) = self.command_times.remove(&e.command_id)
             && self.measure
         {
+            self.response_starts.push(created);
             self.response_times.push(ticks() - created);
+        }
+        if e.kind == "ack" {
+            self.accepted += 1;
+        }
+        if e.kind == "reject" {
+            self.rejected += 1;
+        }
+        if e.kind == "execution" && matches!(e.status, 3 | 4) {
+            self.fills += 1;
+        }
+        if e.kind == "execution" && e.status == 5 {
+            self.cancelled += 1;
         }
         self.sequence = e.sequence;
         self.previous = Some(fingerprint);

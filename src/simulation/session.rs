@@ -78,6 +78,16 @@ pub async fn run() -> Result<()> {
     let mut feed = Feed::new(ledger, rs, true, false);
     feed.simulation_decisions = Some(vec![]);
     let mut trader = Trader::new(m.instruments.len());
+    let frame_capacity = if measure { m.frames - m.warmup } else { 0 };
+    let event_capacity = if measure { m.frames } else { 0 };
+    let mut processing = Vec::with_capacity(frame_capacity);
+    let mut applications = Vec::with_capacity(event_capacity);
+    let mut delivery = Vec::with_capacity(event_capacity);
+    let mut processing_starts = Vec::with_capacity(frame_capacity);
+    let mut application_starts = Vec::with_capacity(event_capacity);
+    let mut delivery_starts = Vec::with_capacity(event_capacity);
+    trader.response_times.reserve_exact(event_capacity);
+    trader.response_starts.reserve_exact(event_capacity);
     let (sink, stream) = os.split();
     let (tx, mut outbound) = mpsc::channel::<Out>(CAPACITY);
     let (report_tx, mut reports) = mpsc::channel::<Result<Packet>>(CAPACITY);
@@ -138,9 +148,10 @@ pub async fn run() -> Result<()> {
     let (mut measured_end, mut cpu_end, mut allocated_end) = (0, 0, 0);
     let mut allocated_start = 0;
     let mut finishing = false;
-    let mut processing = vec![];
-    let mut applications = vec![];
-    let mut delivery = vec![];
+    let mut schedule_start = None;
+    let mut schedule_end = None;
+    let mut work_start = [0i64; 8];
+    let mut work_end = [0i64; 8];
     let mut readiness = vec![[0u64; 4]; m.instruments.len()];
     let mut high = [0usize; 3];
     let mut held = None;
@@ -156,7 +167,8 @@ pub async fn run() -> Result<()> {
                         let t = ticks();
                         let sent = e.server_ticks;
                         trader.apply(e, &mut feed, finishing)?;
-                        if measure && !finishing && frames > m.warmup {
+                        if measure && !finishing && frames >= m.warmup {
+                            application_starts.push(t); delivery_starts.push(sent);
                             applications.push(ticks() - t);
                             delivery.push(ticks() - sent);
                         }
@@ -177,7 +189,8 @@ pub async fn run() -> Result<()> {
                             let t = ticks();
                             let sent = e.server_ticks;
                             trader.apply(e, &mut feed, finishing)?;
-                            if measure && !finishing && frames > m.warmup {
+                            if measure && !finishing && frames >= m.warmup {
+                                application_starts.push(t); delivery_starts.push(sent);
                                 applications.push(ticks() - t);
                                 delivery.push(ticks() - sent);
                             }
@@ -198,6 +211,8 @@ pub async fn run() -> Result<()> {
                 measured_end = ticks();
                 cpu_end = cpu();
                 allocated_end = crate::metrics::allocated();
+                schedule_end=Some(crate::metrics::scheduling::capture());
+                work_end=trader.work();
             }
             if m.mode == "deterministic" || step == -1 {
                 while trader.sequence < watermark {
@@ -241,9 +256,11 @@ pub async fn run() -> Result<()> {
             *feed.simulation_decisions.as_mut().unwrap() = touched;
             frames += 1;
             last_market = ticks();
-            if measure && frames > m.warmup { processing.push(last_market - begin); }
+            if measure && frames > m.warmup { processing_starts.push(begin); processing.push(last_market - begin); }
             if frames == m.warmup {
-                measured_start = last_market;
+                work_start=trader.work();
+                schedule_start=Some(crate::metrics::scheduling::capture());
+                measured_start = ticks();
                 cpu_start = cpu();
                 if measure { crate::metrics::track_allocations(); }
                 allocated_start = crate::metrics::allocated();
@@ -257,27 +274,38 @@ pub async fn run() -> Result<()> {
         ensure!(frames == m.frames, "incomplete frame count");
         let cpu_ns = cpu_end - cpu_start;
         let drain_cpu = cpu() - cpu_end;
-        let memory = rss();
+        let memory = rss()?;
         let drain = ticks() - measured_end;
         let wall_seconds = started.elapsed().as_secs_f64();
+        let buffers_grew=processing.capacity()!=frame_capacity || processing_starts.capacity()!=frame_capacity ||
+            applications.capacity()!=event_capacity || delivery.capacity()!=event_capacity || application_starts.capacity()!=event_capacity ||
+            delivery_starts.capacity()!=event_capacity || trader.response_times.capacity()!=event_capacity || trader.response_starts.capacity()!=event_capacity;
+        let work=|v:[i64;8]|json!({"commands":v[0],"reports":v[1],"accepted":v[2],"fills":v[3],"rejected":v[4],"cancels":v[5],"decisions":v[6],"ready_decisions":v[7]});
+        let subtract=|a:[i64;8],b:[i64;8]|std::array::from_fn(|i|a[i]-b[i]);
         if measure {
             use std::io::Write;
             let mut file = std::io::BufWriter::new(std::fs::File::create(format!("{output}.samples.csv"))?);
-            writeln!(file, "metric,index,nanoseconds")?;
-            for (name, samples) in [
-                ("frame_processing", &processing), ("report_application", &applications),
-                ("command_creation_to_response_apply", &trader.response_times),
-                ("report_delivery_and_apply", &delivery),
+            writeln!(file, "metric,index,nanoseconds,start_monotonic_ns,end_monotonic_ns")?;
+            for (name, samples, starts) in [
+                ("frame_processing", &processing, &processing_starts), ("report_application", &applications, &application_starts),
+                ("command_creation_to_response_apply", &trader.response_times, &trader.response_starts),
+                ("report_delivery_and_apply", &delivery, &delivery_starts),
             ] {
-                for (i, s) in samples.iter().enumerate() { writeln!(file, "{name},{i},{s}")?; }
+                for (i, s) in samples.iter().enumerate() { writeln!(file, "{name},{i},{s},{},{}",starts[i],starts[i]+s)?; }
             }
         }
         Ok(json!({
-            "schema_version": 1, "instrumented": measure, "language": "Rust", "mode": m.mode,
+            "schema_version": 2, "instrumented": measure, "language": "Rust", "mode": m.mode,
             "completed": true, "frames": frames, "commands": trader.next, "reports": trader.sequence,
             "decisions": trader.decisions, "ready_decisions": trader.ready,
             "trace_hash": format!("{:x}",trader.trace.clone().finalize()), "state": state(&feed),
             "cpu_nanoseconds": cpu_ns, "resident_bytes": memory,
+            "measured_work":work(subtract(work_end,work_start)),"warmup_work":work(work_start),
+            "drain_work":work(subtract(trader.work(),work_end)),"total_work":work(trader.work()),
+            "work_scope":"client commands created and unique reports applied after warmup through end marker; drain excluded",
+            "scheduling":crate::metrics::scheduling::report(schedule_start.as_ref().context("no measurement start")?,schedule_end.as_ref().context("no measurement end")?),
+            "runtime":{"executor":"tokio current_thread","processor_count":std::thread::available_parallelism().ok().map(|n|n.get()),"tcp_nodelay":true},
+            "sample_buffers":{"frame_capacity":frame_capacity,"event_capacity":event_capacity,"growth_detected":buffers_grew},
             "memory_snapshot_phase": "after_drain_before_report",
             "allocated_bytes": if measure { Some(allocated_end-allocated_start) } else { None },
             "drain_cpu_nanoseconds": drain_cpu, "measured_duration_ns": measured_end-measured_start,

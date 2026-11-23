@@ -42,27 +42,10 @@ pub(super) fn state(f: &Feed) -> Value {
 }
 
 pub(super) fn cpu() -> i64 {
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) },
-        0
-    );
-    t.tv_sec * 1_000_000_000 + t.tv_nsec
+    crate::metrics::cpu()
 }
-
-pub(super) fn rss() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .unwrap_or_default()
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("VmRSS:")
-                .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
-        })
-        .unwrap_or(0)
-        * 1024
+pub(super) fn rss() -> std::io::Result<u64> {
+    crate::metrics::memory::resident_bytes()
 }
 
 pub(super) fn summary(v: Vec<i64>) -> Value {
