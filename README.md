@@ -211,3 +211,9 @@ The shared documentation lives in the C# checkout under `docs/`:
 - [Benchmark setup and execution](https://github.com/georgi2005atanasov/AssumptionZero.CSharp/blob/main/docs/testing.md)
 - [Controlled exchange runbook](https://github.com/georgi2005atanasov/AssumptionZero.CSharp/blob/main/docs/closed-loop-benchmark.md)
 - [Recorded comparison report](https://github.com/georgi2005atanasov/AssumptionZero.CSharp/blob/main/docs/benchmark-accepted-2026-10-02.md)
+
+## Licence
+
+Original AssumptionZero code and its software documentation are available under
+the [MIT License](LICENSE). See [licensing scope](LICENSING.md) and
+[third-party notices](THIRD-PARTY-NOTICES.md) for exclusions and upstream terms.

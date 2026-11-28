@@ -18,5 +18,5 @@ Those dependencies retain their respective upstream licences and notices. This
 file is not a complete transitive dependency licence audit and does not replace
 the notices needed for redistribution of a compiled binary.
 
-The project-wide licence for original AssumptionZero code remains an owner
-decision. No project-wide licence has been granted by this notice.
+Original AssumptionZero code is MIT-licensed by owner approval on 28 November
+2026. See `LICENSE` and `LICENSING.md`; upstream terms remain separate.
