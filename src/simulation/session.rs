@@ -28,6 +28,8 @@ fn commands(t: &mut Trader, step: i64) -> Value {
 
 pub async fn run() -> Result<()> {
     let measure = std::env::var("SIM_MEASURE").unwrap_or_default() != "false";
+    let classify = measure && std::env::var("SIM_CLASSIFY").unwrap_or_default() == "true";
+    let runtime_start = runtime_evidence();
     let url = std::env::var("SIM_EXCHANGE_URL")?;
     let output = std::env::var("SIM_OUTPUT")?;
     let (mut os, _) = connect_async(format!("{url}/orders")).await?;
@@ -80,6 +82,8 @@ pub async fn run() -> Result<()> {
     let mut trader = Trader::new(m.instruments.len());
     let frame_capacity = if measure { m.frames - m.warmup } else { 0 };
     let event_capacity = if measure { m.frames } else { 0 };
+    let mut frame_classes: Vec<(i64, i64)> = Vec::with_capacity(if classify { frame_capacity } else { 0 });
+    let mut report_classes: Vec<ReportClass> = Vec::with_capacity(if classify { event_capacity } else { 0 });
     let mut processing = Vec::with_capacity(frame_capacity);
     let mut applications = Vec::with_capacity(event_capacity);
     let mut delivery = Vec::with_capacity(event_capacity);
@@ -164,6 +168,7 @@ pub async fn run() -> Result<()> {
             if m.mode == "async" {
                 while let Ok(p) = reports.try_recv() {
                     for e in p?.events.unwrap_or_default() {
+                        let meta = if classify { Some(report_meta(&e, &trader, feed.runtimes.len())) } else { None };
                         let t = ticks();
                         let sent = e.server_ticks;
                         trader.apply(e, &mut feed, finishing)?;
@@ -171,6 +176,7 @@ pub async fn run() -> Result<()> {
                             application_starts.push(t); delivery_starts.push(sent);
                             applications.push(ticks() - t);
                             delivery.push(ticks() - sent);
+                            if let Some(meta) = meta { report_classes.push(meta); }
                         }
                     }
                 }
@@ -186,6 +192,7 @@ pub async fn run() -> Result<()> {
                     },
                     p = reports.recv(), if m.mode == "async" => {
                         for e in p.context("report connection closed")??.events.unwrap_or_default() {
+                            let meta = if classify { Some(report_meta(&e, &trader, feed.runtimes.len())) } else { None };
                             let t = ticks();
                             let sent = e.server_ticks;
                             trader.apply(e, &mut feed, finishing)?;
@@ -193,6 +200,7 @@ pub async fn run() -> Result<()> {
                                 application_starts.push(t); delivery_starts.push(sent);
                                 applications.push(ticks() - t);
                                 delivery.push(ticks() - sent);
+                            if let Some(meta) = meta { report_classes.push(meta); }
                             }
                         }
                         continue;
@@ -238,6 +246,8 @@ pub async fn run() -> Result<()> {
                 continue;
             }
             ensure!(step == frames as i64 + 1, "market sequence mismatch");
+            let commands_before = if classify { trader.next } else { 0 };
+            let decisions_before = if classify { trader.decisions } else { 0 };
             let begin = ticks();
             feed.binary(&data[24..])?;
             let event_time = i64::from_le_bytes(data[32..40].try_into()?)
@@ -256,7 +266,10 @@ pub async fn run() -> Result<()> {
             *feed.simulation_decisions.as_mut().unwrap() = touched;
             frames += 1;
             last_market = ticks();
-            if measure && frames > m.warmup { processing_starts.push(begin); processing.push(last_market - begin); }
+            if measure && frames > m.warmup {
+                processing_starts.push(begin); processing.push(last_market - begin);
+                if classify { frame_classes.push(((trader.decisions - decisions_before) as i64, trader.next - commands_before)); }
+            }
             if frames == m.warmup {
                 work_start=trader.work();
                 schedule_start=Some(crate::metrics::scheduling::capture());
@@ -277,13 +290,26 @@ pub async fn run() -> Result<()> {
         let memory = rss()?;
         let drain = ticks() - measured_end;
         let wall_seconds = started.elapsed().as_secs_f64();
+        let runtime_end = runtime_evidence();
         let buffers_grew=processing.capacity()!=frame_capacity || processing_starts.capacity()!=frame_capacity ||
             applications.capacity()!=event_capacity || delivery.capacity()!=event_capacity || application_starts.capacity()!=event_capacity ||
-            delivery_starts.capacity()!=event_capacity || trader.response_times.capacity()!=event_capacity || trader.response_starts.capacity()!=event_capacity;
+            delivery_starts.capacity()!=event_capacity || trader.response_times.capacity()!=event_capacity || trader.response_starts.capacity()!=event_capacity ||
+            (classify && (frame_classes.capacity()!=frame_capacity || report_classes.capacity()!=event_capacity));
         let work=|v:[i64;8]|json!({"commands":v[0],"reports":v[1],"accepted":v[2],"fills":v[3],"rejected":v[4],"cancels":v[5],"decisions":v[6],"ready_decisions":v[7]});
         let subtract=|a:[i64;8],b:[i64;8]|std::array::from_fn(|i|a[i]-b[i]);
         if measure {
             use std::io::Write;
+            if classify {
+                let mut file = std::io::BufWriter::new(std::fs::File::create(format!("{output}.classes.csv"))?);
+                writeln!(file, "metric,index,work_class,decisions,commands,event_kind,event_status,balance_entries,balance_callbacks,distinct_runtime_recipients,duplicate")?;
+                for (i, &(decisions, commands)) in frame_classes.iter().enumerate() {
+                    let class = if commands > 0 { "command" } else if decisions > 0 { "decision_no_command" } else { "no_decision" };
+                    writeln!(file, "frame_processing,{i},{class},{decisions},{commands},,,,,,0")?;
+                }
+                for (i, r) in report_classes.iter().enumerate() {
+                    writeln!(file, "report_application,{i},report,,,{},{},{},{},{},{}", r.kind, r.status, r.balances, r.callbacks, r.recipients, u8::from(r.duplicate))?;
+                }
+            }
             let mut file = std::io::BufWriter::new(std::fs::File::create(format!("{output}.samples.csv"))?);
             writeln!(file, "metric,index,nanoseconds,start_monotonic_ns,end_monotonic_ns")?;
             for (name, samples, starts) in [
@@ -294,8 +320,11 @@ pub async fn run() -> Result<()> {
                 for (i, s) in samples.iter().enumerate() { writeln!(file, "{name},{i},{s},{},{}",starts[i],starts[i]+s)?; }
             }
         }
-        Ok(json!({
-            "schema_version": 2, "instrumented": measure, "language": "Rust", "mode": m.mode,
+        let diagnostics = json!({"classification_enabled": classify, "process_id": std::process::id(),
+            "measurement_window": {"start_monotonic_ns": measured_start,"end_monotonic_ns":measured_end},
+            "runtime_evidence": {"start":runtime_start,"end":runtime_end}});
+        let mut report = json!({
+            "schema_version": 3, "instrumented": measure, "language": "Rust", "mode": m.mode,
             "completed": true, "frames": frames, "commands": trader.next, "reports": trader.sequence,
             "decisions": trader.decisions, "ready_decisions": trader.ready,
             "trace_hash": format!("{:x}",trader.trace.clone().finalize()), "state": state(&feed),
@@ -308,7 +337,8 @@ pub async fn run() -> Result<()> {
             "sample_buffers":{"frame_capacity":frame_capacity,"event_capacity":event_capacity,"growth_detected":buffers_grew},
             "memory_snapshot_phase": "after_drain_before_report",
             "allocated_bytes": if measure { Some(allocated_end-allocated_start) } else { None },
-            "drain_cpu_nanoseconds": drain_cpu, "measured_duration_ns": measured_end-measured_start,
+            "drain_cpu_nanoseconds": drain_cpu,
+            "drain_cpu_scope":"after measured end through reconciliation and final acknowledgement; before RSS/runtime snapshots, sorting and export", "measured_duration_ns": measured_end-measured_start,
             "drain_duration_ns": drain, "wall_seconds": wall_seconds,
             "processing_ns": summary(processing), "report_application_ns": summary(applications),
             "command_creation_to_response_apply_ns": summary(trader.response_times),
@@ -318,7 +348,9 @@ pub async fn run() -> Result<()> {
                 "symbol": s.symbol,"ready": readiness[i][0],"book_unready": readiness[i][1],
                 "warming": readiness[i][2],"signal_fault": readiness[i][3]
             })).collect::<Vec<_>>()
-        }))
+        });
+        report.as_object_mut().unwrap().extend(diagnostics.as_object().unwrap().clone());
+        Ok(report)
     }.await;
     reader.abort();
     market_reader.abort();
@@ -326,4 +358,23 @@ pub async fn run() -> Result<()> {
     let report = result?;
     std::fs::write(output, serde_json::to_vec(&report)?)?;
     Ok(())
+}
+
+// Metadata is read before the report timer, and saved after it. The callbacks count
+// includes every call to balance_changed (even if it makes no state change).
+struct ReportClass { kind: &'static str, status: i32, balances: usize, callbacks: usize, recipients: usize, duplicate: bool }
+fn report_meta(e: &super::protocol::Event, t: &Trader, runtimes: usize) -> ReportClass {
+    let duplicate = e.sequence == t.sequence;
+    let balances = e.balances.len();
+    ReportClass { kind: match e.kind.as_str() { "ack" => "ack", "reject" => "reject", "execution" => "execution", _ => "unknown" },
+        status: e.status as i32, balances, callbacks: if duplicate { 0 } else { balances*runtimes },
+        recipients: if !duplicate && balances>0 { runtimes } else { 0 }, duplicate }
+}
+fn runtime_evidence() -> Value {
+    let status = std::fs::read_to_string("/proc/self/status").ok();
+    json!({"captured_monotonic_ns":ticks(),"process_id":std::process::id(),
+        "processor_count":std::thread::available_parallelism().ok().map(|n|n.get()),
+        "affinity_list":status.as_ref().and_then(|s|s.lines().find_map(|s|s.strip_prefix("Cpus_allowed_list:").map(str::trim))),
+        "executor":"tokio current_thread","clock":"CLOCK_MONOTONIC on Linux",
+        "compiler":env!("RUSTC_VERSION")})
 }

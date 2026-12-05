@@ -50,5 +50,5 @@ pub(super) fn rss() -> std::io::Result<u64> {
 
 pub(super) fn summary(v: Vec<i64>) -> Value {
     let l = Latency::from(v);
-    json!({"count": l.count,"p50": l.p50,"p99": l.p99,"p999": l.p999,"maximum": l.maximum})
+    json!({"count": l.count,"p50": l.p50,"p90":l.p90,"p99": l.p99,"p999": l.p999,"maximum": l.maximum})
 }

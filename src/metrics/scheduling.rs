@@ -6,6 +6,10 @@ pub(crate) struct ThreadSwitches {
     tid: u32,
     voluntary: i64,
     involuntary: i64,
+    name: String,
+    user_ticks: i64,
+    system_ticks: i64,
+    start_time_ticks: i64,
 }
 #[derive(Clone, Serialize)]
 pub(crate) struct Snapshot {
@@ -19,6 +23,17 @@ pub(crate) struct Snapshot {
     threads: Vec<ThreadSwitches>,
     source: String,
     pub error: Option<String>,
+    clock_ticks_per_second: Option<i64>,
+    unreadable_thread_ids: Vec<u32>,
+}
+#[cfg(target_os = "linux")]
+fn stat(text: &str) -> std::io::Result<(String, i64, i64, i64)> {
+    let first = text.find('(').ok_or_else(|| std::io::Error::other("stat comm missing"))?;
+    let last = text.rfind(')').filter(|&n| n > first).ok_or_else(|| std::io::Error::other("stat comm incomplete"))?;
+    let fields: Vec<_> = text[last+1..].split_whitespace().collect();
+    let number = |n: usize| fields.get(n).ok_or_else(|| std::io::Error::other("stat truncated"))?
+        .parse::<i64>().map_err(std::io::Error::other);
+    Ok((text[first+1..last].into(), number(11)?, number(12)?, number(19)?))
 }
 #[cfg(target_os = "linux")]
 fn field(text: &str, key: &str) -> std::io::Result<i64> {
@@ -39,6 +54,8 @@ pub(crate) fn capture() -> Snapshot {
         threads: vec![],
         source: "unavailable".into(),
         error: Some("Context-switch telemetry requires Linux".into()),
+        clock_ticks_per_second: None,
+        unreadable_thread_ids: vec![],
     };
     #[cfg(target_os = "linux")]
     {
@@ -47,19 +64,19 @@ pub(crate) fn capture() -> Snapshot {
             s.os_threads = Some(field(&status, "Threads:")?);
             s.main_thread_voluntary = Some(field(&status, "voluntary_ctxt_switches:")?);
             s.main_thread_involuntary = Some(field(&status, "nonvoluntary_ctxt_switches:")?);
+            s.clock_ticks_per_second = Some(unsafe { libc::sysconf(libc::_SC_CLK_TCK) });
             for entry in std::fs::read_dir("/proc/self/task")? {
                 let entry = entry?;
-                if let Ok(text) = std::fs::read_to_string(entry.path().join("status")) {
+                let tid = entry.file_name().to_string_lossy().parse().map_err(std::io::Error::other)?;
+                if let (Ok(text), Ok(cpu)) = (std::fs::read_to_string(entry.path().join("status")),
+                    std::fs::read_to_string(entry.path().join("stat"))) {
+                    let (name, user_ticks, system_ticks, start_time_ticks) = stat(&cpu)?;
                     s.threads.push(ThreadSwitches {
-                        tid: entry
-                            .file_name()
-                            .to_string_lossy()
-                            .parse()
-                            .map_err(std::io::Error::other)?,
+                        tid, name, user_ticks, system_ticks, start_time_ticks,
                         voluntary: field(&text, "voluntary_ctxt_switches:")?,
                         involuntary: field(&text, "nonvoluntary_ctxt_switches:")?,
                     });
-                }
+                } else { s.unreadable_thread_ids.push(tid); }
             }
             s.threads.sort_by_key(|t| t.tid);
             let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
@@ -69,7 +86,7 @@ pub(crate) fn capture() -> Snapshot {
             let usage = unsafe { usage.assume_init() };
             s.voluntary = Some(usage.ru_nvcsw);
             s.involuntary = Some(usage.ru_nivcsw);
-            s.source = "getrusage(RUSAGE_SELF); /proc/self/status; /proc/self/task/*/status".into();
+            s.source = "getrusage(RUSAGE_SELF); /proc/self/status; /proc/self/task/*/{status,stat}".into();
             Ok(())
         })();
         s.error = result.err().map(|e| e.to_string());
@@ -87,6 +104,11 @@ pub(crate) fn report(start: &Snapshot, end: &Snapshot) -> serde_json::Value {
 }
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[test]
+    fn stat_handles_nested_parentheses() {
+        let fields = (3..51).map(|n| if n == 3 { "S".into() } else { n.to_string() }).collect::<Vec<_>>().join(" ");
+        assert_eq!(super::stat(&format!("321 (worker (pool) 7) {fields}")).unwrap(), ("worker (pool) 7".into(),14,15,22));
+    }
     #[test]
     fn process_counters_advance() {
         let a = super::capture();
